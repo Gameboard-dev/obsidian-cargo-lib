@@ -414,6 +414,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "read-tracker-core"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "obsidian-kit",
+ "serde",
+ "serde-wasm-bindgen",
+ "view-marks",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "regex"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
