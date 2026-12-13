@@ -2,13 +2,14 @@
 # draw marks over a note's text), each plugin's WebAssembly crate, and the build tool (pack/). Dependencies are compiled once for all of them, in target/. Augmented View's model server
 # (augmented-view/server) and Quarry's service (quarry/service) are native programs with their own workspaces and
 # build settings; both use native-kit/ (the hardware), also outside this workspace. quarry/schema (the settings,
-# shared by Quarry's plugin and service) is a member.
+# shared by Quarry's plugin and service) is a member, and so is a plugin's module loaded only when needed (latex/docx,
+# LaTeX's Word writer; pack builds it beside the plugin's own).
 #
 # This folder is the repository obsidian-kit; each plugin is a repository of its own, cloned into it (README.md), and
 # whichever plugins are present are members.
 [workspace]
 resolver = "2"
-members = ["shared", "view-marks", "word-count", "pack", "*/core", "*/schema", "*/note"]
+members = ["shared", "view-marks", "word-count", "pack", "*/core", "*/schema", "*/note", "*/docx"]
 exclude = ["augmented-view/server", "native-kit", "quarry/service"]
 
 # Builds (https://doc.rust-lang.org/cargo/reference/profiles.html). Dependencies are compiled once and kept in target/;

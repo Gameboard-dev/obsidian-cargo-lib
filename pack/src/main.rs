@@ -16,6 +16,12 @@
 //!   released with its SHA-256 (a `.sha256` file, for users to check their download by hand) and its licences (the
 //!   plugin's LICENSE and `licences/<kind>.txt`, which users keep beside the program); without them the release fails.
 //! - Nothing is regenerated when the compiled module is unchanged (its hash is kept in target/pack/<plugin>.stamp).
+//! - A part loaded only when needed (LaTeX's Word writer, which would otherwise triple the module every start loads):
+//!   main.js names it with the lines `const WASM_<PART> = null;` and `const GLUE_<PART> = null;`, and pack builds the
+//!   crate `<plugin>/<part>` (`<plugin>-<part>`) the same way, to `<plugin_with_underscores>_<part>.wasm`. A released
+//!   or deployed main.js gets the part's module base64-encoded in the first line and its bindings as a function in the
+//!   second (`const GLUE_DOCX = () => { ...; return wasm_bindgen; };`), so the part too runs no code from a string;
+//!   main.js compiles it only when it is first used. Unreleased, main.js reads the part's .wasm beside it.
 //!
 //! WebAssembly SIMD (simd128) is on for every plugin: every runtime they meet has it (Obsidian's Electron, Chrome/Edge
 //! 91+, Firefox 89+, Safari 16.4+; an older Safari, e.g. Ignis on an iPhone before iOS 16.4, would fail to load the
@@ -60,13 +66,9 @@ fn inline_glue(js: &str, glue: &str) -> String {
     out
 }
 
-fn bundle(main_js: &Path, wasm: &Path, glue: &str) -> String {
-    let js = inline_glue(&fs::read_to_string(main_js).unwrap(), glue);
-    if !js.contains("const WASM = null;") {
-        return js;
-    }
+/// Base64 (RFC 4648, <https://www.rfc-editor.org/rfc/rfc4648#section-4>).
+fn base64(bytes: &[u8]) -> String {
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bytes = fs::read(wasm).unwrap();
     let mut out = String::with_capacity(bytes.len() * 4 / 3 + 4);
     for c in bytes.chunks(3) {
         let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
@@ -74,7 +76,61 @@ fn bundle(main_js: &Path, wasm: &Path, glue: &str) -> String {
             out.push(if i <= c.len() { B64[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
         }
     }
-    js.replace("const WASM = null;", &format!("const WASM = \"{out}\";"))
+    out
+}
+
+/// main.js with the module and the parts (name, .wasm, bindings) written in, where it has the lines for them.
+fn bundle(main_js: &Path, wasm: &Path, glue: &str, parts: &[(String, std::path::PathBuf, String)]) -> String {
+    let mut js = inline_glue(&fs::read_to_string(main_js).unwrap(), glue);
+    if js.contains("const WASM = null;") {
+        js = js.replace("const WASM = null;", &format!("const WASM = \"{}\";", base64(&fs::read(wasm).unwrap())));
+    }
+    for (part, file, part_glue) in parts {
+        let upper = part.to_uppercase();
+        js = js.replace(&format!("const WASM_{upper} = null;"), &format!("const WASM_{upper} = \"{}\";", base64(&fs::read(file).unwrap())));
+        // the part's bindings in a function of their own: they declare wasm_bindgen too
+        js = js.replace(&format!("const GLUE_{upper} = null;"), &format!("const GLUE_{upper} = () => {{\n{}\nreturn wasm_bindgen;\n}};", part_glue.trim_end()));
+    }
+    js
+}
+
+/// The parts main.js names (`const WASM_<PART> = null;`), lower case.
+fn parts_named(main_js: &str) -> Vec<String> {
+    main_js
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("const WASM_")?.strip_suffix(" = null;").map(str::to_lowercase))
+        .collect()
+}
+
+/// Builds `<plugin>/<dir>` (crate `<krate>`) to WebAssembly with its bindings, written to `target` with the bindings
+/// in the custom section "glue"; nothing when the compiled module is as at the last run. Returns the bindings.
+fn build_module(root: &Path, krate: &str, lib: &str, target: &Path, profile: &str, label: &str) -> String {
+    run(Command::new("cargo").current_dir(root).args(["build", "--config", SIMD, "--profile", profile, "--target", "wasm32-unknown-unknown", "-p", krate]));
+    let out = root.join("target/pack").join(krate);
+    let compiled = root.join(format!("target/wasm32-unknown-unknown/{profile}/{lib}.wasm"));
+    let mut h = DefaultHasher::new();
+    fs::read(&compiled).unwrap().hash(&mut h);
+    let stamp = format!("{profile} {:016x}", h.finish());
+    let stamp_file = root.join(format!("target/pack/{label}.stamp"));
+    let name = target.file_name().unwrap().to_string_lossy().to_string();
+    if fs::read_to_string(&stamp_file).ok().as_deref() == Some(stamp.as_str()) && target.exists() && out.join(format!("{lib}.js")).exists() {
+        println!("{name}: unchanged");
+    } else {
+        run(Command::new("wasm-bindgen").args(["--target", "no-modules", "--out-dir"]).arg(&out).arg(&compiled));
+        let mut wasm = fs::read(out.join(format!("{lib}_bg.wasm"))).unwrap();
+        let glue = fs::read(out.join(format!("{lib}.js"))).unwrap();
+        let mut section = Vec::new();
+        leb(4, &mut section);
+        section.extend(b"glue");
+        section.extend(&glue);
+        wasm.push(0); // section id 0: custom
+        leb(section.len(), &mut wasm);
+        wasm.extend(section);
+        fs::write(target, &wasm).unwrap();
+        fs::write(&stamp_file, stamp).unwrap();
+        println!("{name}: {} KB ({} KB of it bindings), {profile} build", wasm.len() / 1024, glue.len() / 1024);
+    }
+    fs::read_to_string(out.join(format!("{lib}.js"))).expect("the bindings wasm-bindgen wrote")
 }
 
 /// Unsigned LEB128, as WebAssembly encodes sizes (<https://webassembly.github.io/spec/core/binary/values.html#integers>).
@@ -100,32 +156,17 @@ fn main() {
     let root = manifest.parent().unwrap();
     let plugin = root.join(&name);
     let (krate, stem) = (format!("{name}-core"), name.replace('-', "_"));
-    let out = root.join("target/pack").join(&name);
     let target = plugin.join(format!("{stem}.wasm"));
-    run(Command::new("cargo").current_dir(root).args(["build", "--config", SIMD, "--profile", profile, "--target", "wasm32-unknown-unknown", "-p", &krate]));
-
-    let compiled = root.join(format!("target/wasm32-unknown-unknown/{profile}/{stem}_core.wasm"));
-    let mut h = DefaultHasher::new();
-    fs::read(&compiled).unwrap().hash(&mut h);
-    let stamp = format!("{profile} {:016x}", h.finish());
-    let stamp_file = root.join(format!("target/pack/{name}.stamp"));
-    if fs::read_to_string(&stamp_file).ok().as_deref() == Some(stamp.as_str()) && target.exists() {
-        println!("{stem}.wasm: unchanged");
-    } else {
-        run(Command::new("wasm-bindgen").args(["--target", "no-modules", "--out-dir"]).arg(&out).arg(&compiled));
-        let mut wasm = fs::read(out.join(format!("{stem}_core_bg.wasm"))).unwrap();
-        let glue = fs::read(out.join(format!("{stem}_core.js"))).unwrap();
-        let mut section = Vec::new();
-        leb(4, &mut section);
-        section.extend(b"glue");
-        section.extend(&glue);
-        wasm.push(0); // section id 0: custom
-        leb(section.len(), &mut wasm);
-        wasm.extend(section);
-        fs::write(&target, &wasm).unwrap();
-        fs::write(&stamp_file, stamp).unwrap();
-        println!("{stem}.wasm: {} KB ({} KB of it bindings), {profile} build", wasm.len() / 1024, glue.len() / 1024);
-    }
+    let glue = build_module(root, &krate, &format!("{stem}_core"), &target, profile, &name);
+    // the parts main.js loads when needed, each built the same way
+    let parts: Vec<(String, std::path::PathBuf, String)> = parts_named(&fs::read_to_string(plugin.join("main.js")).unwrap_or_default())
+        .into_iter()
+        .map(|part| {
+            let file = plugin.join(format!("{stem}_{part}.wasm"));
+            let part_glue = build_module(root, &format!("{name}-{part}"), &format!("{stem}_{part}"), &file, profile, &format!("{name}-{part}"));
+            (part, file, part_glue)
+        })
+        .collect();
 
     // A server: its own workspace (server/.cargo/config.toml, and any machine settings in a parent folder), in
     // `<plugin>/server` (Augmented View's) or `<plugin>/service` (Quarry's), built as `<plugin>-server` or `-service`.
@@ -142,8 +183,7 @@ fn main() {
         println!("CPU server: {}", server.join("target/cpu/release").join(&exe).display());
     }
 
-    let glue = fs::read_to_string(out.join(format!("{stem}_core.js"))).expect("the bindings wasm-bindgen wrote");
-    let main_js = bundle(&plugin.join("main.js"), &plugin.join(format!("{stem}.wasm")), &glue);
+    let main_js = bundle(&plugin.join("main.js"), &plugin.join(format!("{stem}.wasm")), &glue, &parts);
     let inlined = main_js.contains("const WASM = \"");
     if let Some(i) = args.iter().position(|a| a == "--release") {
         let dir = args.get(i + 1).filter(|d| !d.starts_with("--")).cloned().unwrap_or_else(|| panic!("--release needs a folder"));
@@ -201,10 +241,13 @@ fn main() {
             fs::copy(plugin.join(f), Path::new(&dir).join(f)).unwrap();
         }
         let wasm = format!("{stem}.wasm");
-        if inlined {
-            _ = fs::remove_file(Path::new(&dir).join(&wasm)); // an older deploy's
-        } else {
-            fs::copy(plugin.join(&wasm), Path::new(&dir).join(&wasm)).unwrap();
+        let part_files = parts.iter().map(|(_, f, _)| f.file_name().unwrap().to_string_lossy().to_string());
+        for file in std::iter::once(wasm.clone()).chain(part_files) {
+            if inlined {
+                _ = fs::remove_file(Path::new(&dir).join(&file)); // an older deploy's
+            } else {
+                fs::copy(plugin.join(&file), Path::new(&dir).join(&file)).unwrap();
+            }
         }
         println!("copied to {dir}");
     }
