@@ -225,15 +225,29 @@ fn macro_names_are_settings() {
 
 #[test]
 fn bib_names() {
-    assert_eq!(family("van der Berg, Jan"), "Berg");
-    assert_eq!(family("Jan van der Berg"), "Berg");
-    assert_eq!(family("de la Torre, Maria"), "Torre");
-    assert_eq!(family("Le Roux, Paul"), "Le Roux");
-    assert_eq!(family("{Information Commissioner's Office}"), "Information Commissioner's Office");
-    assert_eq!(family("Mart{\\'\\i}nez-D{\\'\\i}az, Laura"), "Mart{\\'\\i}nez-D{\\'\\i}az");
-    assert_eq!(family("John Smith"), "Smith");
-    assert_eq!(cited_names("Smith, J. and Jones, A. and Brown, B."), "Smith et al.");
-    assert_eq!(cited_names("Smith, J. and others"), "Smith et al.");
+    assert_eq!(family("van der Berg, Jan", false), "Berg");
+    assert_eq!(family("Jan van der Berg", false), "Berg");
+    assert_eq!(family("de la Torre, Maria", false), "Torre");
+    assert_eq!(family("Le Roux, Paul", false), "Le Roux");
+    assert_eq!(family("{Information Commissioner's Office}", false), "Information Commissioner's Office");
+    assert_eq!(family("Mart{\\'\\i}nez-D{\\'\\i}az, Laura", false), "Mart{\\'\\i}nez-D{\\'\\i}az");
+    assert_eq!(family("John Smith", false), "Smith");
+    assert_eq!(cited_names("Smith, J. and Jones, A. and Brown, B.", false), "Smith et al.");
+    assert_eq!(cited_names("Smith, J. and others", false), "Smith et al.");
+    // the prefix with useprefix (the entry's option, or the name's own in biblatex's extended name format), as biblatex
+    // prints it: "van Dijk et al." (2026-12-17)
+    assert_eq!(family("van der Berg, Jan", true), "van der Berg");
+    assert_eq!(family("Jan van der Berg", true), "van der Berg");
+    assert_eq!(family("Le Roux, Paul", true), "Le Roux");
+    assert_eq!(family("family=Dijk, given=Anna, prefix=van, useprefix=true", false), "van Dijk");
+    assert_eq!(family("family=Dijk, given=Anna, prefix=van, useprefix=false", true), "Dijk");
+    assert_eq!(family("given=Jean, prefix={de la}, family={Rousse}", false), "Rousse");
+    assert_eq!(family("given=Jean, prefix={de la}, family={Rousse}", true), "de la Rousse");
+    assert_eq!(family("family={Robert and Sons, Inc.}", false), "Robert and Sons, Inc.");
+    assert_eq!(cited_names("family=Dijk, given=Anna, prefix=van, useprefix=true and Doe, Jane and Roe, Rick", false), "van Dijk et al.");
+    assert!(entry_useprefix("useprefix=true, maxnames=3") && entry_useprefix("useprefix") && !entry_useprefix("useprefix=false"));
+    let names = Names::from_bib("@article{p, author = {van der Berg, Jan}, options = {useprefix=true}, title = {T}}");
+    assert_eq!(names.get("p").unwrap().0, "van der Berg");
     let names = Names::from_bib(BIB);
     assert_eq!(names.get("two").unwrap().0, "Jones and Brown");
     assert_eq!(names.get("none").unwrap(), &(String::new(), "A Work without Author".to_string()));

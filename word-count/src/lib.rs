@@ -559,7 +559,8 @@ impl Names {
             let Some((key, fields)) = body.split_once(',') else { continue };
             let f = bib_fields(fields);
             let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-            let names = ["shortauthor", "author", "shorteditor", "editor", "translator"].iter().find_map(|k| get(k)).map(cited_names).unwrap_or_default();
+            let useprefix = get("options").is_some_and(entry_useprefix);
+            let names = ["shortauthor", "author", "shorteditor", "editor", "translator"].iter().find_map(|k| get(k)).map(|l| cited_names(l, useprefix)).unwrap_or_default();
             let title = get("shorttitle").or(get("title")).unwrap_or("").to_string();
             entries.insert(key.trim().to_string(), (names, title));
         }
@@ -606,10 +607,10 @@ fn bib_fields(s: &str) -> Vec<(String, String)> {
 
 /// A name list as a narrative citation prints it: one family name, two joined by `and`, or the first and `et al.` for
 /// three or more (or for `and others`).
-fn cited_names(list: &str) -> String {
+fn cited_names(list: &str, useprefix: bool) -> String {
     let names = split_names(list);
     let others = names.last().is_some_and(|n| n.trim() == "others");
-    let fams: Vec<String> = names.iter().filter(|n| n.trim() != "others").map(|n| family(n)).collect();
+    let fams: Vec<String> = names.iter().filter(|n| n.trim() != "others").map(|n| family(n, useprefix)).collect();
     match (fams.len(), others) {
         (0, _) => String::new(),
         (1, false) => fams[0].clone(),
@@ -638,38 +639,84 @@ fn split_names(list: &str) -> Vec<String> {
     out.into_iter().filter(|n| !n.is_empty()).collect()
 }
 
-/// A name's family part without its lower-case prefix (BibTeX's "von"): `van der Berg, Jan` -> `Berg`, `Jan van der
-/// Berg` -> `Berg`, `{World Health Organization}` -> `World Health Organization`, `Le Roux, Paul` -> `Le Roux`.
-fn family(name: &str) -> String {
+/// A name's family part as a citation prints it. Its lower-case prefix (BibTeX's "von") is left out, as biblatex leaves
+/// it out without `useprefix`: `van der Berg, Jan` -> `Berg`, `Jan van der Berg` -> `Berg`, `{World Health
+/// Organization}` -> `World Health Organization`, `Le Roux, Paul` -> `Le Roux`. With `useprefix` (the entry's option,
+/// or the name's own in biblatex's extended name format, `family=Dijk, given=Anna, prefix=van, useprefix=true`) the
+/// prefix is printed: `van Dijk`.
+fn family(name: &str, useprefix: bool) -> String {
     let name = name.trim();
+    if let Some(parts) = extended_name(name) {
+        let part = |k: &str| parts.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        let use_it = part("useprefix").map_or(useprefix, |v| v.is_empty() || v == "true");
+        let fam = part("family").unwrap_or("");
+        return match part("prefix").filter(|p| use_it && !p.is_empty()) {
+            Some(p) => format!("{p} {fam}"),
+            None => fam.to_string(),
+        };
+    }
     let first_part = match top_level_comma(name) {
         Some(c) => &name[..c],
         None => name,
     };
     let words = split_top(first_part);
     let lower = |w: &str| w.chars().find(|c| c.is_alphabetic() || *c == '{').is_some_and(|c| c.is_lowercase());
-    let fam: Vec<&str> = if top_level_comma(name).is_some() {
+    // (the prefix, the family)
+    let (pre, fam): (&[&str], &[&str]) = if top_level_comma(name).is_some() {
         // "von Last": the family is what follows the last lower-case word
         match words.iter().rposition(|w| lower(w)) {
-            Some(k) if k + 1 < words.len() => words[k + 1..].to_vec(),
-            _ => words.clone(),
+            Some(k) if k + 1 < words.len() => (&words[..=k], &words[k + 1..]),
+            _ => (&[], &words[..]),
         }
     } else {
         // "First von Last": the last word, and the words after a lower-case one
         match words.iter().position(|w| lower(w)).filter(|&k| k + 1 < words.len()) {
-            Some(_) => {
+            Some(first_lower) => {
                 let last_lower = words.iter().rposition(|w| lower(w)).unwrap();
-                if last_lower + 1 < words.len() { words[last_lower + 1..].to_vec() } else { words[words.len() - 1..].to_vec() }
+                if last_lower + 1 < words.len() { (&words[first_lower..=last_lower], &words[last_lower + 1..]) } else { (&[], &words[words.len() - 1..]) }
             }
-            None => words.last().map(|w| vec![*w]).unwrap_or_default(),
+            None => (&[], words.len().checked_sub(1).map_or(&[][..], |k| &words[k..])),
         }
     };
-    let out = fam.join(" ");
-    let inner = out.strip_prefix('{').and_then(|s| s.strip_suffix('}'));
-    match inner {
-        Some(s) if !s.contains(['{', '}']) => s.to_string(),
-        _ => out,
+    let out = if useprefix && !pre.is_empty() { format!("{} {}", pre.join(" "), fam.join(" ")) } else { fam.join(" ") };
+    unbrace(&out).to_string()
+}
+
+/// `{x}` -> `x`, when x holds no other braces.
+fn unbrace(s: &str) -> &str {
+    match s.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        Some(inner) if !inner.contains(['{', '}']) => inner,
+        _ => s,
     }
+}
+
+/// The parts of a name in biblatex's extended name format, `family=Dijk, given=Anna, prefix=van, useprefix=true`, by
+/// lower-case key, each value without its braces; None for a name in BibTeX's own format.
+fn extended_name(name: &str) -> Option<Vec<(String, String)>> {
+    const KEYS: [&str; 9] = ["family", "given", "prefix", "suffix", "useprefix", "family-i", "given-i", "prefix-i", "suffix-i"];
+    let mut parts = Vec::new();
+    let mut rest = name;
+    loop {
+        let (part, more) = match top_level_comma(rest) {
+            Some(c) => (&rest[..c], Some(&rest[c + 1..])),
+            None => (rest, None),
+        };
+        let (k, v) = part.split_once('=')?;
+        let k = k.trim().to_ascii_lowercase();
+        if !KEYS.contains(&k.as_str()) {
+            return None;
+        }
+        parts.push((k, unbrace(v.trim()).to_string()));
+        match more {
+            Some(m) => rest = m,
+            None => return Some(parts),
+        }
+    }
+}
+
+/// Whether an entry's `options` field turns `useprefix` on (`useprefix` or `useprefix=true`).
+fn entry_useprefix(options: &str) -> bool {
+    options.split(',').map(|o| o.split_once('=').map_or((o.trim(), "true"), |(k, v)| (k.trim(), v.trim()))).any(|(k, v)| k == "useprefix" && v == "true")
 }
 
 fn top_level_comma(s: &str) -> Option<usize> {
